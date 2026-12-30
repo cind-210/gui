@@ -1,0 +1,692 @@
+"""Prepare original or split screenshots and run them through SiliconFlow Batch."""
+
+import argparse
+import json
+import logging
+import os
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from hashlib import file_digest, sha256
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import httpx
+from PIL import Image
+
+from api_config import get_openai_config
+from grounding_experiment import (
+    GRID_SHAPES, add_experiment_arguments, build_grounding_request, cut_tiles,
+    experiment_tile_options, parse_grounding_completion, resolve_scale_factor,
+)
+from models.api_profiles import (
+    DEFAULT_THINKING_BUDGET, QWEN_VL_MODELS, SUPPORTED_API_MODELS, THINKING_BUDGET_MODELS,
+)
+from models.gpt_prompts import COORDINATE_RANGES
+from models.gpt_response import EmptyResponseError
+from run_and_score import (
+    ConcurrentJsonlWriter,
+    build_tasks,
+    create_run_directory,
+    dataset_bucket,
+    prediction_record,
+    score_records,
+    save_scores_and_visualize,
+    write_json,
+)
+
+
+CACHE_DIR = "grounding_tiles"
+DIRECT_CACHE_DIR = "grounding_direct"
+BATCH_ENDPOINT = "/v1/chat/completions"
+BATCH_HTTP_TIMEOUT_SECONDS = 1800
+MAX_BATCH_BYTES = 900_000_000
+MAX_BATCH_ROWS = 5_000
+PIPELINED_UPLOAD_ATTEMPTS = 2
+TERMINAL_STATES = {"completed", "failed", "expired", "cancelled"}
+PERMANENT_ROW_STATUS = {400, 401, 403, 404, 405, 413, 415, 422}
+
+
+def tile_cache_dir(method, *, scale_factor=None):
+    scale = resolve_scale_factor(scale_factor)
+    if method == "direct":
+        cache = DIRECT_CACHE_DIR
+    else:
+        cache = f"{CACHE_DIR}_{method}"
+    if scale != 1:
+        cache += f"_scale{str(float(scale)).removesuffix('.0')}x"
+    return cache
+
+
+def prepare_tiles(dataset, samples, method, *, scale_factor=None):
+    output = dataset / tile_cache_dir(method, scale_factor=scale_factor)
+    count = 1 if method == "direct" else GRID_SHAPES[method][0] * GRID_SHAPES[method][1]
+    sources = {sample["img_filename"]: sample["image_path"] for sample in samples}
+    manifest_path = output / "manifest.json"
+    if manifest_path.is_file():
+        manifest = read_checkpoint(manifest_path)
+        for name in sources:
+            paths = manifest[name][method]
+            if len(paths) != count or not all((output / path).is_file() for path in paths):
+                raise ValueError(f"Incomplete {method} tile cache for {name!r} in {output}.")
+        return manifest
+
+    manifest = {}
+    with tempfile.TemporaryDirectory(dir=dataset) as temp_dir:
+        staging = Path(temp_dir) / output.name
+        for index, (name, source_path) in enumerate(sources.items()):
+            with Image.open(source_path) as source:
+                tiles, sizes = cut_tiles(source.convert("RGB"), method, scale_factor=scale_factor)
+            directory = Path(method) / str(index)
+            (staging / directory).mkdir(parents=True, exist_ok=True)
+            paths = []
+            for number, tile in enumerate(tiles, start=1):
+                path = directory / f"{number}.png"
+                tile.save(staging / path, format="PNG")
+                paths.append(path.as_posix())
+            manifest[name] = {method: paths, f"{method}_sizes": sizes}
+        write_json(staging / "manifest.json", manifest)
+        staging.rename(output)
+    return manifest
+
+
+def prepare_direct(dataset, samples, *, scale_factor=None):
+    if resolve_scale_factor(scale_factor) != 1:
+        return prepare_tiles(dataset, samples, "direct", scale_factor=scale_factor)
+    sources = {sample["img_filename"]: Path(sample["image_path"]) for sample in samples}
+    manifest = {}
+    for name, path in sources.items():
+        relative_path = path.relative_to(dataset / "images")
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        manifest[name] = {"direct": [(Path("images") / relative_path).as_posix()]}
+
+    output = dataset / DIRECT_CACHE_DIR
+    output.mkdir(exist_ok=True)
+    manifest_path = output / "manifest.json"
+    if not manifest_path.is_file() or read_checkpoint(manifest_path) != manifest:
+        with tempfile.TemporaryDirectory(dir=output) as staging:
+            staged_manifest = Path(staging) / manifest_path.name
+            write_json(staged_manifest, manifest)
+            staged_manifest.replace(manifest_path)
+    return manifest
+
+
+def request_row(sample, entry, dataset, method, model, content_order="image-first", request_style="current", *,
+                scale_factor=None, include_cell_aspect_ratio=False, coordinate_max=1,
+                add_vision_id=False, add_row_id=False, output_format="object",
+                thinking_budget=DEFAULT_THINKING_BUDGET):
+    if method not in entry:
+        with Image.open(sample["image_path"]) as source:
+            images, sizes = cut_tiles(source.convert("RGB"), method, scale_factor=scale_factor)
+        entry[f"{method}_sizes"] = sizes
+    else:
+        image_root = dataset
+        if method != "direct" or resolve_scale_factor(scale_factor) != 1:
+            image_root /= tile_cache_dir(method, scale_factor=scale_factor)
+        if method == "direct":
+            with Image.open(image_root / entry[method][0]) as source:
+                images = [source.convert("RGB")]
+        else:
+            images = [(image_root / path).read_bytes() for path in entry[method]]
+    body = build_grounding_request(
+        sample["prompt_to_evaluate"], images, entry.get(f"{method}_sizes"), method, model,
+        content_order, request_style, coordinate_max=coordinate_max,
+        include_cell_aspect_ratio=include_cell_aspect_ratio,
+        add_vision_id=add_vision_id, add_row_id=add_row_id, output_format=output_format,
+        thinking_budget=thinking_budget,
+    )
+    return {"custom_id": sample["task_key"], "method": "POST", "url": BATCH_ENDPOINT, "body": body}
+
+
+def encode_rows(rows):
+    for row in rows:
+        yield (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def request_shards(requests, max_bytes=MAX_BATCH_BYTES, max_rows=MAX_BATCH_ROWS, *,
+                   open_source=tempfile.TemporaryFile):
+    """Yield open streams strictly below max_bytes. The caller closes each stream."""
+    source = open_source()
+    try:
+        keys = []
+        digest = sha256()
+        for request in requests:
+            line = next(encode_rows((request,)))
+            key = request["custom_id"]
+            if len(line) >= max_bytes:
+                raise ValueError(f"Request {key!r} must be smaller than the batch byte limit ({max_bytes} bytes).")
+            if source.tell() + len(line) >= max_bytes:
+                source.seek(0)
+                part, source = source, None
+                yield part, keys, digest.hexdigest()
+                source = open_source()
+                keys = []
+                digest = sha256()
+            source.write(line)
+            keys.append(key)
+            digest.update(line)
+            if len(keys) == max_rows:
+                source.seek(0)
+                part, source = source, None
+                yield part, keys, digest.hexdigest()
+                source = open_source()
+                keys = []
+                digest = sha256()
+        if keys:
+            source.seek(0)
+            part, source = source, None
+            yield part, keys, digest.hexdigest()
+    finally:
+        if source is not None:
+            source.close()
+
+
+def checkpoint(path, value):
+    temporary = path.with_suffix(".tmp")
+    write_json(temporary, value)
+    temporary.replace(path)
+
+
+def read_checkpoint(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@contextmanager
+def single_runner(run_dir):
+    with (run_dir / ".batch.lock").open("a+b") as lock:
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise RuntimeError(f"Cannot lock batch run {run_dir}: {error}") from error
+        yield
+
+
+def retryable_http_status(status):
+    return status in {408, 429} or 500 <= status < 600
+
+
+def retry_read(read):
+    for attempt in range(4):
+        try:
+            return read()
+        except httpx.TransportError:
+            if attempt == 3:
+                raise
+        except httpx.HTTPStatusError as error:
+            if attempt == 3 or not retryable_http_status(error.response.status_code):
+                raise
+        time.sleep(2 ** attempt)
+
+
+def get_json(client, path, **kwargs):
+    return retry_read(lambda: client.get(path, **kwargs).raise_for_status().json())
+
+
+def download_rows(url):
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("SiliconFlow batch returned an invalid output URL.")
+    with httpx.stream("GET", url, timeout=BATCH_HTTP_TIMEOUT_SECONDS) as response:
+        response.raise_for_status()
+        for line in response.iter_lines():
+            if line.strip():
+                yield json.loads(line)
+
+
+def find_batch(client, state):
+    matches = set()
+    after = None
+    seen = set()
+    while True:
+        page = get_json(client, "/batches", params={"limit": 100, **({"after": after} if after else {})})
+        for job in page["data"]:
+            if (job.get("input_file_id") == state["input_file_id"]
+                    and (job.get("metadata") or {}).get("grounding_shard") == state["marker"]):
+                matches.add(job["id"])
+        if not page.get("has_more"):
+            break
+        after = page["last_id"]
+        if not after or after in seen:
+            raise RuntimeError("Batch list pagination did not advance.")
+        seen.add(after)
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"Could not uniquely reconcile batch {state['marker']} for {state['input_file_id']} "
+            f"({len(matches)} matches). Resume later to check again."
+        )
+    return matches.pop()
+
+
+def start_or_resume_batch(client, source, path, state):
+    if "batch_id" in state:
+        return
+    if "input_file_id" not in state:
+        def upload_file():
+            source.seek(0)
+            file_id = client.post(
+                "/files", data={"purpose": "batch"},
+                files={"file": ("grounding.jsonl", source, "application/jsonl")},
+            ).raise_for_status().json()["data"]["id"]
+            if not isinstance(file_id, str) or not file_id:
+                raise ValueError("Batch upload response did not contain a file ID.")
+            return file_id
+
+        if "task_keys" in state:
+            failures = state.setdefault("upload_errors", [])
+            while True:
+                try:
+                    state["input_file_id"] = upload_file()
+                except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
+                    failure = {"type": type(error).__name__}
+                    if isinstance(error, httpx.HTTPStatusError):
+                        failure["status_code"] = error.response.status_code
+                    failures.append(failure)
+                    checkpoint(path, state)
+                    if len(failures) >= PIPELINED_UPLOAD_ATTEMPTS:
+                        raise
+                    time.sleep(1)
+                else:
+                    del state["upload_errors"]
+                    break
+        else:
+            state["input_file_id"] = retry_read(upload_file)
+        checkpoint(path, state)
+    if state.get("creating"):
+        state["batch_id"] = find_batch(client, state)
+    else:
+        state["creating"] = True
+        checkpoint(path, state)
+        try:
+            creation = client.post("/batches", json={
+                "input_file_id": state["input_file_id"],
+                "endpoint": BATCH_ENDPOINT,
+                "completion_window": "24h",
+                "metadata": {"grounding_shard": state["marker"]},
+            })
+            state["batch_id"] = creation.raise_for_status().json()["id"]
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code in PERMANENT_ROW_STATUS:
+                state["creating"] = False
+                checkpoint(path, state)
+                raise
+            state["batch_id"] = find_batch(client, state)
+        except (httpx.TransportError, ValueError, KeyError):
+            state["batch_id"] = find_batch(client, state)
+    checkpoint(path, state)
+    print(f"Tracking {state['batch_id']} ({path.stem})", flush=True)
+
+
+def collect_batch(client, path, state):
+    batch_id = state["batch_id"]
+    job = get_json(client, f"/batches/{batch_id}")
+    while job["status"] not in TERMINAL_STATES:
+        time.sleep(10)
+        job = get_json(client, f"/batches/{batch_id}")
+    rows = []
+    for field in ("output_file_id", "error_file_id"):
+        cache = path.with_name(f"{path.stem}-{field}.json")
+        if cache.exists():
+            rows.extend(read_checkpoint(cache))
+        elif job.get(field):
+            try:
+                downloaded = retry_read(lambda: list(download_rows(job[field])))
+            except httpx.HTTPStatusError as error:
+                raise RuntimeError(
+                    f"Batch {batch_id} {field} download returned HTTP {error.response.status_code}."
+                ) from None
+            except httpx.TransportError as error:
+                raise RuntimeError(f"Batch {batch_id} {field} download failed: {type(error).__name__}.") from None
+            checkpoint(cache, downloaded)
+            rows.extend(downloaded)
+    return job, rows
+
+
+def submit_batches(client, requests, run_dir, attempt):
+    directory = run_dir / "batches"
+    directory.mkdir(exist_ok=True)
+    for number, (source, keys, digest) in enumerate(request_shards(requests), start=1):
+        path = directory / f"{attempt}-{number}.json"
+        with source:
+            state = batch_state(path, digest)
+            start_or_resume_batch(client, source, path, state)
+        yield from finish_batch(client, path, state, keys)
+
+
+def batch_state(path, digest):
+    state = read_checkpoint(path) if path.exists() else {"digest": digest, "marker": uuid4().hex}
+    if state["digest"] != digest:
+        raise ValueError(f"Batch inputs changed since checkpoint {path.name}.")
+    return state
+
+
+def finish_batch(client, path, state, keys):
+    rows_path = path.with_name(f"{path.stem}-rows.json")
+    if "status" in state:
+        return read_checkpoint(rows_path)
+    job, rows = collect_batch(client, path, state)
+    actual = {row["custom_id"] for row in rows}
+    missing = set(keys) - actual
+    if len(actual) != len(rows) or actual - set(keys):
+        raise ValueError(f"Batch {state['batch_id']} returned duplicate or unexpected custom_id values.")
+    if missing:
+        raise RuntimeError(
+            f"Batch {state['batch_id']} ended as {job['status']} with {len(missing)} missing results. "
+            f"Batch errors: {job.get('errors')}"
+        )
+    checkpoint(rows_path, rows)
+    state["status"] = job["status"]
+    checkpoint(path, state)
+    return rows
+
+
+def submit_pipelined_batches(client, pending, make_request, manifest, run_dir, attempt, max_samples):
+    directory = run_dir / "batches"
+    directory.mkdir(exist_ok=True)
+    submitted = []
+    filenames = {sample["task_key"]: sample["img_filename"] for sample in pending}
+    max_rows = min(max_samples, MAX_BATCH_ROWS)
+    previous = None
+    staging = directory / f"{attempt}-building.tmp"
+
+    def prepare_shards(samples):
+        return request_shards(
+            (make_request(sample) for sample in samples), max_rows=max_rows,
+            open_source=lambda: staging.open("w+b"),
+        )
+
+    def upload(path, state):
+        payload = path.with_suffix(".jsonl")
+        try:
+            if "input_file_id" in state:
+                start_or_resume_batch(client, None, path, state)
+            else:
+                with payload.open("rb") as source:
+                    start_or_resume_batch(client, source, path, state)
+        finally:
+            recorded = read_checkpoint(path)
+            if ("input_file_id" in recorded
+                    or len(recorded.get("upload_errors", [])) >= PIPELINED_UPLOAD_ATTEMPTS):
+                payload.unlink(missing_ok=True)
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as uploader:
+            def schedule(path, state, keys):
+                nonlocal previous
+                if previous is not None:
+                    previous.result()
+                previous = uploader.submit(upload, path, state)
+                submitted.append((path, state, keys))
+
+            offset = 0
+            while (path := directory / f"{attempt}-{len(submitted) + 1}.json").exists():
+                state = read_checkpoint(path)
+                payload = path.with_suffix(".jsonl")
+                uploaded = "input_file_id" in state
+                failures = len(state.get("upload_errors", []))
+                if not uploaded and not payload.is_file() and not failures:
+                    break
+                keys = state["task_keys"]
+                group = pending[offset:offset + len(keys)]
+                if [sample["task_key"] for sample in group] != keys:
+                    raise ValueError(f"Batch samples changed since checkpoint {path.name}.")
+                manifest.update(state["tile_layout"])
+                if not uploaded:
+                    if failures >= PIPELINED_UPLOAD_ATTEMPTS or not payload.is_file():
+                        with closing(prepare_shards(group)) as shards:
+                            source, rebuilt_keys, digest = next(shards)
+                            source.close()
+                        if rebuilt_keys != keys or digest != state["digest"]:
+                            raise ValueError(f"Rebuilt batch input does not match {path.name}.")
+                        staging.replace(payload)
+                        if failures >= PIPELINED_UPLOAD_ATTEMPTS:
+                            del state["upload_errors"]
+                            checkpoint(path, state)
+                    else:
+                        with payload.open("rb") as source:
+                            if payload.stat().st_size >= MAX_BATCH_BYTES:
+                                raise ValueError(f"Saved batch input {payload.name} must be smaller than {MAX_BATCH_BYTES} bytes.")
+                            if file_digest(source, "sha256").hexdigest() != state["digest"]:
+                                raise ValueError(f"Saved batch input {payload.name} does not match its checkpoint.")
+                schedule(path, state, keys)
+                offset += len(keys)
+
+            for number, (source, keys, digest) in enumerate(
+                prepare_shards(pending[offset:]), start=len(submitted) + 1,
+            ):
+                source.close()
+                path = directory / f"{attempt}-{number}.json"
+                state = {
+                    "digest": digest, "marker": uuid4().hex, "task_keys": keys,
+                    "tile_layout": {filenames[key]: manifest[filenames[key]].copy() for key in keys},
+                }
+                checkpoint(path, state)
+                staging.replace(path.with_suffix(".jsonl"))
+                schedule(path, state, keys)
+            if previous is not None:
+                previous.result()
+    finally:
+        staging.unlink(missing_ok=True)
+    for path, state, keys in submitted:
+        yield from finish_batch(client, path, state, keys)
+
+
+class PermanentBatchRequestError(ValueError):
+    pass
+
+
+def parse_row(row, entry, method, *, coordinate_max=1, output_format="object"):
+    if row is None:
+        raise ValueError("Batch response is missing this custom_id.")
+    response = row.get("response") or {}
+    body = response.get("body") or {}
+    error = row.get("error") or body.get("error")
+    status = response.get("status_code")
+    error_kind = error.get("type") if isinstance(error, dict) else None
+    if status in PERMANENT_ROW_STATUS or error_kind == "invalid_request_error":
+        raise PermanentBatchRequestError(f"Batch request rejected: {status} {error or body.get('message')}")
+    if error or (status is not None and status >= 400) or ("code" in body and not body.get("choices")):
+        raise ValueError(f"Batch request failed: {status} {error or body.get('message')}")
+    choices = [SimpleNamespace(message=SimpleNamespace(**choice["message"]))
+               for choice in body.get("choices", [])]
+    completion = SimpleNamespace(usage=SimpleNamespace(**(body.get("usage") or {})), choices=choices)
+    return parse_grounding_completion(
+        completion, method, entry.get(f"{method}_sizes"), coordinate_max=coordinate_max,
+        output_format=output_format,
+    )
+
+
+def infer_batches(
+    samples, manifest, method, submit, attempt_writer, prediction_writer, *, coordinate_max=1,
+    output_format="object",
+):
+    pending = {sample["task_key"]: sample for sample in samples}
+    if len(pending) != len(samples):
+        raise ValueError("Batch task keys must be unique.")
+    attempts = {key: [] for key in pending}
+    records = []
+    for attempt_number in range(1, 5):
+        rows = {}
+        for row in submit(list(pending.values()), attempt_number):
+            key = row["custom_id"]
+            if key not in pending or key in rows:
+                raise ValueError(f"Unexpected or repeated batch custom_id: {key!r}.")
+            rows[key] = row
+        for key, sample in list(pending.items()):
+            permanent = False
+            try:
+                result = parse_row(
+                    rows.get(key), manifest[sample["img_filename"]], method,
+                    coordinate_max=coordinate_max, output_format=output_format,
+                )
+            except ValueError as error:
+                result = None
+                usage = error.usage if isinstance(error, EmptyResponseError) else None
+                error_text = f"{type(error).__name__}: {error}"
+                permanent = isinstance(error, PermanentBatchRequestError)
+            else:
+                usage = result["usage"]
+                error_text = None
+            attempt = {
+                "attempt": attempt_number,
+                "status": "success" if result is not None else "failed",
+                "usage": usage,
+                "elapsed_seconds": None,
+                "error": error_text,
+            }
+            attempts[key].append(attempt)
+            attempt_writer.write({"task_key": key, "id": sample["id"], **attempt})
+            if result is not None or permanent or attempt_number == 4:
+                record = prediction_record(sample, {
+                    "status": attempt["status"], "response": result, "attempts": attempts[key],
+                })
+                prediction_writer.write(record)
+                records.append(record)
+                del pending[key]
+        if not pending:
+            break
+    return records
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dataset", type=Path)
+    parser.add_argument("--prepare", action="store_true")
+    add_experiment_arguments(parser)
+    parser.add_argument("--model", choices=SUPPORTED_API_MODELS,
+                        help="SiliconFlow model ID (required for batch inference).")
+    parser.add_argument("--output_root", default="./results")
+    parser.add_argument("--resume", type=Path, help="Continue a batch run using its existing result directory.")
+    parser.add_argument("--batch-max-samples", type=int,
+                        help="Pipeline uploads with up to N samples per batch and no on-disk tile cache.")
+    args = parser.parse_args()
+    coordinate_max = COORDINATE_RANGES[args.coordinate_range]
+    if not args.prepare and args.method is None:
+        parser.error("--method is required unless --prepare is set")
+    if not args.prepare and args.model is None:
+        parser.error("--model is required for batch inference")
+    if not args.prepare and args.model in QWEN_VL_MODELS:
+        parser.error(f"{args.model} requires online inference via run_and_score.py")
+    if args.prepare and args.resume:
+        parser.error("--resume requires batch inference")
+    if args.batch_max_samples is not None:
+        if args.batch_max_samples < 1:
+            parser.error("--batch-max-samples must be a positive integer")
+        if args.prepare:
+            parser.error("--batch-max-samples requires batch inference")
+    try:
+        tile_options = experiment_tile_options(args)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.resume and not (args.resume / "batch_run.json").is_file():
+        parser.error("--resume must point to an existing batch run directory")
+    dataset = args.dataset.resolve()
+    samples = build_tasks(SimpleNamespace(
+        screenspot_test=dataset / "annotations", screenspot_imgs=dataset / "images",
+        task="all", inst_style="instruction", language="en", gt_type="positive",
+    ))
+    if not samples:
+        raise ValueError(f"No ScreenSpot-Pro tasks found in {dataset / 'annotations'}.")
+    if args.prepare and args.method is None:
+        for method in ("direct", *GRID_SHAPES):
+            if method == "direct":
+                manifest = prepare_direct(dataset, samples, scale_factor=tile_options["scale_factor"])
+            else:
+                manifest = prepare_tiles(dataset, samples, method, **tile_options)
+            print(f"Prepared or verified {len(manifest)} screenshots in {dataset / tile_cache_dir(method, **tile_options)}")
+        return
+    if args.batch_max_samples is not None:
+        manifest = {}
+    elif args.method == "direct":
+        manifest = prepare_direct(dataset, samples, scale_factor=tile_options["scale_factor"])
+    else:
+        manifest = prepare_tiles(dataset, samples, args.method, **tile_options)
+    if args.prepare:
+        print(f"Prepared or verified {len(manifest)} screenshots in {dataset / tile_cache_dir(args.method, **tile_options)}")
+        return
+
+    config = get_openai_config(args.model, explicit_model=args.model)
+    if config.base_url not in {"https://api.siliconflow.cn/v1", "https://api.siliconflow.com/v1"}:
+        raise ValueError("Configure a SiliconFlow /v1 base URL in .env.")
+    if not config.api_key:
+        raise ValueError("Configure a SiliconFlow API key in .env.")
+    # Batch result download URLs can contain temporary access signatures.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    run_dir = args.resume or create_run_directory(
+        args.output_root, args.model, args.method, dataset_bucket(dataset)
+    )
+    settings = {
+        "dataset": str(dataset),
+        "base_url": config.base_url,
+        "model": args.model,
+        "method": args.method,
+        "content_order": args.content_order,
+        "request_style": args.request_style,
+        "coordinate_range": args.coordinate_range,
+        "include_cell_aspect_ratio": args.include_cell_aspect_ratio,
+        "task_keys": [sample["task_key"] for sample in samples],
+    }
+    settings.update(tile_options)
+    if args.batch_max_samples is not None:
+        settings["batch_max_samples"] = args.batch_max_samples
+    if args.add_vision_id:
+        settings["add_vision_id"] = True
+    if args.add_row_id:
+        settings["add_row_id"] = True
+    if args.output_format != "object":
+        settings["output_format"] = args.output_format
+    if args.model in THINKING_BUDGET_MODELS:
+        settings["thinking_budget"] = args.thinking_budget
+    with single_runner(run_dir):
+        config_path = run_dir / "batch_run.json"
+        if args.resume:
+            if read_checkpoint(config_path) != settings:
+                parser.error("Dataset, model and method settings must match the original run.")
+        else:
+            checkpoint(config_path, settings)
+        print(f"Batch run directory: {run_dir.resolve()}", flush=True)
+        with httpx.Client(base_url=config.base_url, timeout=BATCH_HTTP_TIMEOUT_SECONDS,
+                          headers={"Authorization": f"Bearer {config.api_key}"}) as client:
+            def make_request(sample):
+                return request_row(
+                    sample, manifest.setdefault(sample["img_filename"], {}), dataset, args.method,
+                    args.model, args.content_order, args.request_style,
+                    coordinate_max=coordinate_max,
+                    include_cell_aspect_ratio=args.include_cell_aspect_ratio,
+                    add_vision_id=args.add_vision_id, add_row_id=args.add_row_id, output_format=args.output_format,
+                    thinking_budget=args.thinking_budget, **tile_options,
+                )
+
+            def submit(pending, attempt):
+                if args.batch_max_samples is not None:
+                    return submit_pipelined_batches(
+                        client, pending, make_request, manifest, run_dir, attempt, args.batch_max_samples,
+                    )
+                return submit_batches(client, (make_request(sample) for sample in pending), run_dir, attempt)
+
+            with tempfile.TemporaryDirectory(dir=run_dir) as staging:
+                attempts = ConcurrentJsonlWriter(Path(staging) / "attempts.jsonl")
+                predictions = ConcurrentJsonlWriter(Path(staging) / "predictions.jsonl")
+                records = infer_batches(
+                    samples, manifest, args.method, submit, attempts, predictions,
+                    coordinate_max=coordinate_max, output_format=args.output_format,
+                )
+                attempts.path.replace(run_dir / attempts.path.name)
+                predictions.path.replace(run_dir / predictions.path.name)
+        if args.batch_max_samples is not None:
+            checkpoint(run_dir / "tile_layout.json", manifest)
+        save_scores_and_visualize(run_dir, score_records(records))
+    print(f"Results saved to {run_dir}")
+
+
+if __name__ == "__main__":
+    main()

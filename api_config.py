@@ -1,0 +1,49 @@
+"""Load OpenAI-compatible API settings from environment or the project .env file."""
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+
+ENV_PATH = Path(__file__).with_name(".env")
+
+
+@dataclass(frozen=True)
+class OpenAIConfig:
+    api_key: str | None
+    base_url: str | None
+    model: str
+
+
+def load_dotenv(path=ENV_PATH):
+    """Load simple KEY=VALUE lines without overriding existing environment values."""
+    path = Path(path)
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        name, separator, value = line.partition("=")
+        name = name.strip()
+        if not separator or not name or name.startswith("#"):
+            continue
+        os.environ.setdefault(name, value.strip().strip("\"'").strip())
+
+
+def normalize_openai_base_url(url):
+    """Convert a complete chat-completions URL to the base URL expected by openai.OpenAI."""
+    if not url:
+        return None
+    parsed = urlsplit(url.rstrip("/"))
+    path = parsed.path
+    if path.endswith("/chat/completions"):
+        path = path[: -len("/chat/completions")]
+    return urlunsplit((parsed.scheme, parsed.netloc, path.rstrip("/"), "", ""))
+
+
+def get_openai_config(default_model, explicit_model=None):
+    load_dotenv()
+    api_key = os.environ.get("OPENAI_API_KEY") or os.environ.get("DEEPSEEK_API_KEY")
+    base_url = os.environ.get("OPENAI_API_BASE") or os.environ.get("DEEPSEEK_API_URL")
+    base_url = normalize_openai_base_url(base_url)
+    model = explicit_model or default_model
+    return OpenAIConfig(api_key=api_key, base_url=base_url, model=model)

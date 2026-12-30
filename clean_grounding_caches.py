@@ -1,0 +1,36 @@
+"""Remove generated grounding tile caches from sibling ScreenSpot-Pro datasets."""
+
+import shutil
+from pathlib import Path
+
+
+CACHE_DIRECTORY_NAMES = ("grounding_direct", "grounding_tiles")
+
+
+def clean_caches(root):
+    root = Path(root)
+    removed_count = 0
+    removed_bytes = 0
+    for dataset in root.iterdir():
+        if not dataset.is_dir() or not dataset.name.casefold().startswith("screenspot-pro"):
+            continue
+        for cache in dataset.iterdir():
+            is_cache = cache.name == CACHE_DIRECTORY_NAMES[0] or cache.name.startswith(
+                CACHE_DIRECTORY_NAMES[1]
+            )
+            if not is_cache or not cache.is_dir() or cache.is_symlink():
+                continue
+            removed_bytes += sum(path.stat().st_size for path in cache.rglob("*") if path.is_file())
+            shutil.rmtree(cache)
+            removed_count += 1
+    return removed_count, removed_bytes
+
+
+def main():
+    dataset_root = Path(__file__).resolve().parent.parent
+    removed_count, removed_bytes = clean_caches(dataset_root)
+    print(f"Removed {removed_count} grounding cache directories ({removed_bytes / 1_000_000_000:.3f} GB).")
+
+
+if __name__ == "__main__":
+    main()

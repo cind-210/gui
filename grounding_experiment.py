@@ -1,0 +1,137 @@
+"""Shared screenshot strategies, experiment options and grounding requests."""
+
+import argparse
+import math
+
+from PIL import Image
+
+from models.api_profiles import DEFAULT_THINKING_BUDGET, THINKING_BUDGET_MODELS
+from models.gpt5 import grounding_request
+from models.gpt_prompts import (
+    COORDINATE_RANGES, OUTPUT_FORMATS, append_cell_aspect_ratio,
+    four_grid_prompt, grid_prompt, positive_prompt,
+)
+from models.gpt_response import (
+    parse_four_grid_response, parse_grid_response, parse_grounding_response, read_completion,
+)
+
+
+GRID_SHAPES = {"four_grid": (2, 2), "sixteen_grid": (4, 4)}
+METHODS = {
+    "four_grid": (four_grid_prompt, parse_four_grid_response),
+    "sixteen_grid": (grid_prompt, parse_grid_response),
+}
+REQUEST_STYLES = {
+    "current": {"include_system": True, "reasoning_effort": "high"},
+    "c525130": {"include_system": False, "reasoning_effort": None},
+}
+
+
+def partition_edges(length, count):
+    base, extra = divmod(length, count)
+    return [index * base + min(index, extra) for index in range(count)] + [length]
+
+
+def cut_grid_tiles(image, rows, columns):
+    x_edges = partition_edges(image.width, columns)
+    y_edges = partition_edges(image.height, rows)
+    bounds = [
+        (left, top, right, bottom)
+        for top, bottom in zip(y_edges, y_edges[1:])
+        for left, right in zip(x_edges, x_edges[1:])
+    ]
+    return [image.crop(box) for box in bounds], bounds
+
+
+def resolve_scale_factor(scale_factor=None):
+    if scale_factor is None:
+        return 1.0
+    if not math.isfinite(scale_factor) or scale_factor < 1:
+        raise ValueError("Scale factor must be finite and at least 1.")
+    return scale_factor
+
+
+def cut_tiles(image, method, *, scale_factor=None):
+    scale = resolve_scale_factor(scale_factor)
+    size = (round(image.width * scale), round(image.height * scale))
+    if size != image.size:
+        image = image.resize(size, Image.Resampling.LANCZOS)
+    if method == "direct":
+        return [image], None
+    rows, columns = GRID_SHAPES[method]
+    if image.width < columns or image.height < rows:
+        raise ValueError(f"Screenshot must be at least {columns} pixels wide and {rows} pixels high.")
+    tiles, bounds = cut_grid_tiles(image, rows, columns)
+    if method == "four_grid":
+        return tiles, [image.width, image.height, tiles[0].width, tiles[0].height]
+    return tiles, [image.width, image.height, bounds]
+
+
+def parse_thinking_budget(value):
+    budget = int(value)
+    if not 128 <= budget <= 32768:
+        raise argparse.ArgumentTypeError("thinking budget must be between 128 and 32768")
+    return budget
+
+
+def add_experiment_arguments(parser, *, default_method=None, default_output_format="point-array"):
+    parser.add_argument("--method", choices=("direct", *METHODS), default=default_method)
+    parser.add_argument("--coordinate-range", choices=COORDINATE_RANGES, default="0-1")
+    parser.add_argument("--output-format", choices=OUTPUT_FORMATS, default=default_output_format)
+    parser.add_argument("--thinking-budget", type=parse_thinking_budget, default=DEFAULT_THINKING_BUDGET,
+                        help="Maximum reasoning tokens for thinking models (128–32768, default: %(default)s).")
+    parser.add_argument("--scale-factor", type=float, help="Resize before slicing (default: 1).")
+    parser.add_argument("--content-order", choices=("prompt-first", "image-first"), default="image-first")
+    labels = parser.add_mutually_exclusive_group()
+    labels.add_argument("--add-vision-id", action="store_true", help="Label each input image as Picture N:.")
+    labels.add_argument("--add-row-id", action="store_true", help="Insert a row number before the first image of each row.")
+    parser.add_argument("--request-style", choices=REQUEST_STYLES, default="current")
+    parser.add_argument("--include-cell-aspect-ratio", action="store_true")
+
+
+def experiment_tile_options(args):
+    return {"scale_factor": resolve_scale_factor(getattr(args, "scale_factor", None))}
+
+
+def build_grounding_request(
+    instruction, images, sizes, method, model, content_order="image-first", request_style="current",
+    *, coordinate_max=1, include_cell_aspect_ratio=False, add_vision_id=False,
+    add_row_id=False, output_format="object", thinking_budget=DEFAULT_THINKING_BUDGET,
+):
+    prompt_options = {"coordinate_max": coordinate_max, "model": model, "output_format": output_format}
+    if method == "direct":
+        prompt = positive_prompt(instruction, **prompt_options)
+        rows, columns = 1, 1
+        width, height = images[0].size
+    else:
+        prompt_builder, _ = METHODS[method]
+        width, height = sizes[:2]
+        rows, columns = GRID_SHAPES[method]
+        if method == "sixteen_grid":
+            prompt_options.update(rows=rows, columns=columns)
+        prompt = prompt_builder(instruction, **prompt_options)
+    if include_cell_aspect_ratio:
+        ratio = width * rows / (height * columns)
+        prompt = append_cell_aspect_ratio(prompt, ratio)
+    if add_row_id:
+        prompt += "\nEach standalone number is a row number (starting at 1) that labels the images that follow it in that row."
+    if content_order not in ("image-first", "prompt-first"):
+        raise ValueError(f"Unsupported content order: {content_order!r}.")
+    style = REQUEST_STYLES[request_style]
+    request = grounding_request(
+        model, prompt, images, content_order=content_order, add_vision_id=add_vision_id,
+        images_per_row=columns if add_row_id else None, output_format=output_format, **style,
+    )
+    if model in THINKING_BUDGET_MODELS:
+        request["thinking_budget"] = thinking_budget
+    return request
+
+
+def parse_grounding_completion(completion, method, sizes=None, *, coordinate_max=1, output_format="object"):
+    text, usage = read_completion(completion)
+    if method == "direct":
+        result = parse_grounding_response(text, coordinate_max=coordinate_max, output_format=output_format)
+    else:
+        _, parse = METHODS[method]
+        result = parse(text, sizes, coordinate_max=coordinate_max, output_format=output_format)
+    return {**result, "raw_response": text, "usage": usage}

@@ -1,0 +1,482 @@
+"""Run ScreenSpot-Pro inference with durable attempt logs, then score offline."""
+
+import argparse
+import importlib
+import json
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from pathlib import Path
+from statistics import mean
+
+from grounding_experiment import (
+    add_experiment_arguments, build_grounding_request, cut_tiles,
+    experiment_tile_options, parse_grounding_completion,
+)
+from models.api_profiles import DEFAULT_THINKING_BUDGET, SUPPORTED_API_MODELS
+from models.gpt_prompts import COORDINATE_RANGES
+from models.gpt_response import TOKEN_USAGE_FIELDS
+from screenspot_instructions import get_instruction
+
+
+DEFAULT_TIMEOUT_SECONDS = 300
+WORKER_STATE = threading.local()
+
+
+class ConcurrentJsonlWriter:
+    """Serialize JSONL appends made by multiple inference workers."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()
+
+    def write(self, record):
+        line = json.dumps(record, ensure_ascii=False, default=str)
+        with self.lock:
+            with self.path.open("a", encoding="utf-8", newline="\n") as output:
+                output.write(line + "\n")
+
+
+def dataset_bucket(dataset_path):
+    path = Path(dataset_path)
+    dataset_name = path.parent.name if path.name.casefold() in {"annotations", "images"} else path.name
+    if re.fullmatch(r"screenspot-pro-10-1641-errors", dataset_name, re.IGNORECASE):
+        return "e10"
+    for name in (dataset_name, path.parent.name):
+        match = re.search(r"screenspot-pro-(10|100)$", name, re.IGNORECASE)
+        if match:
+            return match.group(1)
+        if name.lower() == "screenspot-pro":
+            return "all"
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", dataset_name).strip("._")
+
+
+def create_run_directory(output_root, model_name, method_name, dataset, timestamp=None):
+    timestamp = timestamp or datetime.now()
+    safe_model_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", model_name).strip("._")
+    safe_method_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", method_name).strip("._")
+    if not safe_model_name or not safe_method_name:
+        raise ValueError("Model and method names must contain at least one letter or number.")
+    run_dir = (
+        Path(output_root)
+        / f"{timestamp:%y%m%d}"
+        / str(dataset)
+        / f"{safe_model_name}_{safe_method_name}_{timestamp:%Y%m%d_%H%M}"
+    )
+    run_dir.mkdir(parents=True, exist_ok=False)
+    return run_dir
+
+
+def resolve_model_name(args):
+    return args.model_name_or_path or args.model_type
+
+
+def run_with_retries(predict, sample, timeout_seconds=DEFAULT_TIMEOUT_SECONDS, max_retries=3, on_attempt=None):
+    attempts = []
+    for attempt_number in range(1, max_retries + 2):
+        started_at = time.monotonic()
+        usage = None
+        try:
+            response = predict(sample, timeout_seconds)
+            if not isinstance(response, dict):
+                raise TypeError(f"Method returned {type(response).__name__}, expected a dictionary.")
+            usage = response.get("usage")
+            if "point" not in response or "result" not in response:
+                raise ValueError("Method result must include 'point' and 'result' fields.")
+        except Exception as error:
+            status = "timeout" if is_timeout_error(error) else "failed"
+            error_text = f"{type(error).__name__}: {error}"
+            usage = getattr(error, "usage", usage)
+        else:
+            status = "success"
+            error_text = None
+
+        attempt = {
+            "attempt": attempt_number,
+            "status": status,
+            "elapsed_seconds": round(time.monotonic() - started_at, 3),
+            "usage": usage,
+            "error": error_text,
+        }
+        attempts.append(attempt)
+        if on_attempt:
+            on_attempt(attempt)
+        if status == "success":
+            return {"status": "success", "response": response, "attempts": attempts}
+
+    return {"status": "failed", "response": None, "attempts": attempts}
+
+
+def is_timeout_error(error):
+    current = error
+    visited = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        if isinstance(current, TimeoutError) or "timeout" in type(current).__name__.lower():
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def configure_model_timeout(model, timeout_seconds):
+    """Apply the per-request timeout to OpenAI-compatible clients in a model graph."""
+    visited = set()
+
+    def visit(value):
+        if value is None or id(value) in visited:
+            return
+        visited.add(id(value))
+        if isinstance(value, (str, bytes, int, float, bool, list, tuple, set, dict)):
+            if isinstance(value, dict):
+                for nested in value.values():
+                    visit(nested)
+            return
+        attributes = getattr(value, "__dict__", {})
+        for name, nested in list(attributes.items()):
+            if name == "client" and hasattr(nested, "with_options"):
+                setattr(value, name, nested.with_options(timeout=timeout_seconds, max_retries=0))
+            elif type(nested).__module__.startswith("models"):
+                visit(nested)
+
+    visit(model)
+
+
+class BuiltinMethodAdapter:
+    def __init__(self, args, timeout_seconds):
+        from models.gpt5 import GPT5Model
+
+        self.method_name = getattr(args, "method", None) or "direct"
+        self.coordinate_max = COORDINATE_RANGES[getattr(args, "coordinate_range", "0-1")]
+        self.output_format = getattr(args, "output_format", "point-array")
+        self.thinking_budget = getattr(args, "thinking_budget", DEFAULT_THINKING_BUDGET)
+        self.tile_options = experiment_tile_options(args)
+        self.model = GPT5Model(args.model_name_or_path, coordinate_max=self.coordinate_max, **self.tile_options)
+        self.content_order = getattr(args, "content_order", "image-first")
+        self.add_vision_id = getattr(args, "add_vision_id", False)
+        self.add_row_id = getattr(args, "add_row_id", False)
+        self.request_style = getattr(args, "request_style", "current")
+        self.include_cell_aspect_ratio = getattr(args, "include_cell_aspect_ratio", False)
+        configure_model_timeout(self.model, timeout_seconds)
+
+    def predict(self, sample, timeout_seconds):
+        if sample["gt_type"] == "positive":
+            return self.predict_with_strategy(sample)
+        if sample["gt_type"] == "negative" and self.method_name == "direct":
+            return self.model.ground_allow_negative(
+                instruction=sample["prompt_to_evaluate"], image=sample["image_path"]
+            )
+        raise ValueError(f"Unsupported ground truth type {sample['gt_type']!r} for {self.method_name}.")
+
+
+    def predict_with_strategy(self, sample):
+        from PIL import Image
+
+        with Image.open(sample["image_path"]) as source:
+            images, sizes = cut_tiles(source.convert("RGB"), self.method_name, **self.tile_options)
+        request = build_grounding_request(
+            sample["prompt_to_evaluate"], images, sizes, self.method_name, self.model.model_name,
+            self.content_order, self.request_style, coordinate_max=self.coordinate_max,
+            include_cell_aspect_ratio=self.include_cell_aspect_ratio,
+            add_vision_id=self.add_vision_id,
+            add_row_id=self.add_row_id,
+            output_format=self.output_format,
+            thinking_budget=self.thinking_budget,
+        )
+        if "thinking_budget" in request:
+            request["extra_body"] = {"thinking_budget": request.pop("thinking_budget")}
+        response = self.model.client.chat.completions.create(**request)
+        return parse_grounding_completion(
+            response, self.method_name, sizes, coordinate_max=self.coordinate_max,
+            output_format=self.output_format,
+        )
+
+
+def load_adapter_factory(adapter_path):
+    if not adapter_path:
+        return BuiltinMethodAdapter
+    module_name, separator, attribute_name = adapter_path.partition(":")
+    if not separator:
+        raise ValueError("--adapter must use the form module:factory.")
+    factory = getattr(importlib.import_module(module_name), attribute_name)
+    if not callable(factory):
+        raise TypeError(f"Adapter factory {adapter_path!r} is not callable.")
+    return factory
+
+
+def initialize_worker(adapter_factory, args, timeout_seconds):
+    WORKER_STATE.adapter = adapter_factory(args, timeout_seconds)
+
+
+def build_tasks(args):
+    from eval_screenspot_pro import GT_TYPES, INSTRUCTION_STYLES
+
+    image_root = Path(args.screenspot_imgs).resolve()
+    task_filenames = (
+        sorted(Path(args.screenspot_test).glob("*.json"))
+        if args.task == "all"
+        else [Path(args.screenspot_test) / f"{name}.json" for name in args.task.split(",")]
+    )
+    inst_styles = INSTRUCTION_STYLES if args.inst_style == "all" else args.inst_style.split(",")
+    languages = ["en", "cn"] if args.language == "all" else args.language.split(",")
+    gt_types = GT_TYPES if args.gt_type == "all" else args.gt_type.split(",")
+
+    tasks = []
+    for task_path in task_filenames:
+        with task_path.open(encoding="utf-8") as source:
+            task_data = json.load(source)
+        for sample in task_data:
+            for inst_style in inst_styles:
+                for gt_type in gt_types:
+                    for language in languages:
+                        expanded = dict(sample)
+                        expanded["task_filename"] = task_path.stem
+                        expanded["gt_type"] = gt_type
+                        expanded["instruction_style"] = inst_style
+                        expanded["language"] = language
+                        expanded["prompt_to_evaluate"] = get_instruction(
+                            expanded, language, gt_type, inst_style
+                        )
+                        expanded["image_path"] = str(image_root / sample["img_filename"])
+                        expanded["task_key"] = "|".join(
+                            (str(sample["id"]), language, gt_type, inst_style)
+                        )
+                        tasks.append(expanded)
+    return tasks
+
+
+def process_task(sample, attempt_writer, timeout_seconds, max_retries):
+    def predict(task, timeout):
+        return WORKER_STATE.adapter.predict(task, timeout)
+
+    def record_attempt(attempt):
+        attempt_writer.write(
+            {
+                "task_key": sample["task_key"],
+                "id": sample["id"],
+                "attempt": attempt["attempt"],
+                "status": attempt["status"],
+                "elapsed_seconds": attempt["elapsed_seconds"],
+                "usage": attempt["usage"],
+                "error": attempt.get("error"),
+            }
+        )
+
+    outcome = run_with_retries(
+        predict,
+        sample,
+        timeout_seconds=timeout_seconds,
+        max_retries=max_retries,
+        on_attempt=record_attempt,
+    )
+    return prediction_record(sample, outcome)
+
+
+def prediction_record(sample, outcome):
+    attempts = outcome["attempts"]
+    reported_usage = [attempt["usage"] for attempt in attempts if attempt["usage"] is not None]
+    usage = None
+    if reported_usage:
+        usage = {
+            field: sum(attempt_usage[field] for attempt_usage in reported_usage)
+            for field in TOKEN_USAGE_FIELDS
+        }
+    return {
+        "task_key": sample["task_key"],
+        "sample": sample,
+        "status": outcome["status"],
+        "response": outcome["response"],
+        "attempt_count": len(attempts),
+        "elapsed_seconds": attempts[-1]["elapsed_seconds"] if outcome["status"] == "success" else None,
+        "usage": usage,
+        "attempts_with_usage": len(reported_usage),
+    }
+
+
+def summarize_usage(records):
+    elapsed_times = [
+        record["elapsed_seconds"] for record in records if record.get("elapsed_seconds") is not None
+    ]
+    reported_usage = [record["usage"] for record in records if record.get("usage") is not None]
+    return {
+        "mean_elapsed_seconds": round(mean(elapsed_times), 3) if elapsed_times else None,
+        **{
+            f"mean_{field}": round(mean(usage[field] for usage in reported_usage), 3)
+            if reported_usage else None
+            for field in TOKEN_USAGE_FIELDS
+        },
+        "samples_with_usage": len(reported_usage),
+        "samples_with_complete_usage": sum(
+            1 for record in records
+            if record.get("usage") is not None and record["attempts_with_usage"] == record["attempt_count"]
+        ),
+        "attempts_with_usage": sum(record.get("attempts_with_usage", 0) for record in records),
+        "total_attempts": sum(record["attempt_count"] for record in records),
+    }
+
+
+def score_records(records):
+    import eval_screenspot_pro as evaluator
+
+    scored = []
+    failures = []
+    for record in records:
+        sample = record["sample"]
+        if record["status"] != "success":
+            failures.append(record)
+            continue
+        response = record["response"]
+        point = response["point"]
+        img_size = sample["img_size"]
+        point_in_pixel = [point[0] * img_size[0], point[1] * img_size[1]] if point else None
+        result = {
+            "id": sample["id"],
+            "img_path": sample["image_path"],
+            "group": sample.get("group"),
+            "platform": sample["platform"],
+            "application": sample["application"],
+            "lang": sample["language"],
+            "instruction_style": sample["instruction_style"],
+            "prompt_to_evaluate": sample["prompt_to_evaluate"],
+            "gt_type": sample["gt_type"],
+            "ui_type": sample["ui_type"],
+            "task_filename": sample["task_filename"],
+            "pred": point_in_pixel,
+            "raw_response": response.get("raw_response"),
+        }
+        if sample["gt_type"] == "positive":
+            if response["result"] == "target_not_found":
+                result["correctness"] = "target_not_found"
+            else:
+                result["correctness"] = evaluator.eval_sample_positive_gt(sample, response)
+            result["bbox"] = sample["bbox"]
+        else:
+            result["correctness"] = evaluator.eval_sample_negative_gt(sample, response)
+        scored.append(result)
+
+    report = evaluator.evaluate(scored)
+    report["usage_summary"] = summarize_usage(records)
+    report["run_summary"] = {
+        "total_samples": len(records),
+        "scored_samples": len(scored),
+        "failed_samples": len(failures),
+    }
+    report["failures"] = [
+        {
+            "task_key": failure["task_key"],
+            "id": failure["sample"]["id"],
+            "attempt_count": failure["attempt_count"],
+        }
+        for failure in failures
+    ]
+    return report
+
+
+def read_jsonl(path):
+    with Path(path).open(encoding="utf-8") as source:
+        return [json.loads(line) for line in source if line.strip()]
+
+
+def write_json(path, value):
+    with Path(path).open("w", encoding="utf-8", newline="\n") as output:
+        json.dump(value, output, ensure_ascii=False, indent=2, default=str)
+        output.write("\n")
+
+
+def save_scores_and_visualize(result_directory, report):
+    result_directory = Path(result_directory)
+    write_json(result_directory / "scores.json", report)
+    from visualize_errors import create_error_visualizations
+
+    create_error_visualizations(result_directory, sample_count=10)
+
+
+def execute_run(args):
+    if not args.model_type:
+        raise ValueError("--model_type is required unless --score_only is used.")
+    if not args.screenspot_imgs or not args.screenspot_test:
+        raise ValueError("--screenspot_imgs and --screenspot_test are required for inference.")
+    tasks = build_tasks(args)
+    adapter_factory = load_adapter_factory(args.adapter)
+    run_dir = create_run_directory(
+        args.output_root,
+        resolve_model_name(args),
+        getattr(args, "method", None) or "direct",
+        dataset_bucket(args.screenspot_test),
+    )
+    attempt_writer = ConcurrentJsonlWriter(run_dir / "attempts.jsonl")
+    prediction_writer = ConcurrentJsonlWriter(run_dir / "predictions.jsonl")
+    completed_records = []
+
+    with ThreadPoolExecutor(
+        max_workers=args.workers,
+        initializer=initialize_worker,
+        initargs=(adapter_factory, args, args.timeout_seconds),
+    ) as executor:
+        futures = {
+            executor.submit(
+                process_task,
+                sample,
+                attempt_writer,
+                args.timeout_seconds,
+                args.max_retries,
+            ): sample["task_key"]
+            for sample in tasks
+        }
+        for future in as_completed(futures):
+            record = future.result()
+            prediction_writer.write(record)
+            completed_records.append(record)
+
+    report = score_records(completed_records)
+    save_scores_and_visualize(run_dir, report)
+    return run_dir
+
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model_type", choices=("gpt5",))
+    add_experiment_arguments(parser, default_method="direct")
+    parser.add_argument("--model", "--model_name_or_path", dest="model_name_or_path")
+    parser.add_argument("--screenspot_imgs")
+    parser.add_argument("--screenspot_test")
+    parser.add_argument("--task", default="all")
+    parser.add_argument("--inst_style", default="instruction")
+    parser.add_argument("--language", default="en")
+    parser.add_argument("--gt_type", default="positive")
+    parser.add_argument("--output_root", default="./results")
+    parser.add_argument("--workers", type=int, default=5)
+    parser.add_argument("--timeout_seconds", type=int, default=DEFAULT_TIMEOUT_SECONDS)
+    parser.add_argument("--max_retries", type=int, default=3)
+    parser.add_argument("--adapter", help="Optional extensible adapter factory in module:callable form.")
+    parser.add_argument("--score_only", help="Score a completed predictions.jsonl file without model calls.")
+    args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
+    if args.timeout_seconds < 1:
+        parser.error("--timeout_seconds must be at least 1")
+    if args.max_retries < 0:
+        parser.error("--max_retries cannot be negative")
+    if args.model_type == "gpt5" and args.model_name_or_path not in SUPPORTED_API_MODELS:
+        parser.error(f"--model must be one of {', '.join(SUPPORTED_API_MODELS)}")
+    try:
+        experiment_tile_options(args)
+    except ValueError as error:
+        parser.error(str(error))
+    return args
+
+
+def main(args):
+    if args.score_only:
+        predictions_path = Path(args.score_only)
+        report = score_records(read_jsonl(predictions_path))
+        save_scores_and_visualize(predictions_path.parent, report)
+        return predictions_path.parent
+    return execute_run(args)
+
+
+if __name__ == "__main__":
+    run_dir = main(parse_args())
+    print(f"Results saved to {run_dir}")

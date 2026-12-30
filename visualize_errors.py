@@ -1,0 +1,237 @@
+"""Draw model prediction crosses on incorrectly grounded screenshots."""
+
+import argparse
+import json
+import math
+import random
+import re
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+
+OUTPUT_DIRECTORY_NAME = "错误可视化"
+CROSS_ARM_LENGTH = 30
+
+
+def draw_cross(image, point):
+    draw = ImageDraw.Draw(image)
+    x, y = point
+    draw.line((x - CROSS_ARM_LENGTH, y, x + CROSS_ARM_LENGTH, y), fill="red", width=3)
+    draw.line((x, y - CROSS_ARM_LENGTH, x, y + CROSS_ARM_LENGTH), fill="red", width=3)
+
+
+def find_instruction_cn(record, image_path):
+    task_filename = record.get("task_filename")
+    sample_id = record.get("id")
+    if not task_filename or not sample_id:
+        return None
+
+    dataset_directory = image_path.parents[2]
+    annotation_path = dataset_directory / "annotations" / f"{task_filename}.json"
+    with annotation_path.open(encoding="utf-8") as annotation_file:
+        annotations = json.load(annotation_file)
+    for annotation in annotations:
+        if annotation.get("id") == sample_id:
+            return annotation.get("instruction_cn")
+    return None
+
+
+def draw_target_box(image, bbox, instruction_cn):
+    draw = ImageDraw.Draw(image)
+    left, top, right, bottom = bbox
+    draw.rectangle((left, top, right, bottom), outline="red", width=3)
+    if not instruction_cn:
+        return
+
+    label_font = ImageFont.truetype(r"C:\Windows\Fonts\msyh.ttc", 18)
+    text_box = draw.textbbox((0, 0), instruction_cn, font=label_font)
+    label_width = text_box[2] - text_box[0]
+    label_height = text_box[3] - text_box[1]
+    label_top = max(0, top - label_height - 8)
+    draw.rectangle(
+        (left, label_top, left + label_width + 10, label_top + label_height + 8),
+        fill="red",
+    )
+    draw.text(
+        (left + 5, label_top + 3 - text_box[1]),
+        instruction_cn,
+        fill="white",
+        font=label_font,
+    )
+
+
+def read_split_layout(result_directory):
+    settings_path = result_directory / "batch_run.json"
+    if settings_path.is_file():
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        method = settings["method"]
+        if method == "direct":
+            return None, None, None
+        from grounding_experiment import METHODS
+        from siliconflow_batch import tile_cache_dir
+
+        if method not in METHODS:
+            raise ValueError(f"Unsupported split method {method!r} in {settings_path}.")
+        dataset = Path(settings["dataset"])
+        if "batch_max_samples" in settings:
+            manifest = json.loads((result_directory / "tile_layout.json").read_text(encoding="utf-8"))
+            return method, dataset / "images", manifest
+        cache = tile_cache_dir(method, scale_factor=settings.get("scale_factor"))
+        manifest_path = dataset / cache / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return method, dataset / "images", manifest
+
+    run_name = re.fullmatch(r"(.+)_\d{8}_\d{4}", result_directory.name)
+    if run_name:
+        from grounding_experiment import METHODS
+
+        prefix = run_name[1]
+        matches = (method for method in METHODS if prefix.endswith(f"_{method}"))
+        return max(matches, key=len, default=None), None, None
+    return None, None, None
+
+
+def draw_split_guides(image, method, sizes):
+    if method == "four_grid":
+        width, height, middle_x, middle_y = sizes
+        bounds = [(0, 0, middle_x, middle_y), (middle_x, 0, width, middle_y),
+                  (0, middle_y, middle_x, height), (middle_x, middle_y, width, height)]
+    else:
+        width, height, bounds = sizes[:3]
+    if image.size != (width, height):
+        if width < image.width or height < image.height:
+            raise ValueError(f"Tile layout size {(width, height)} does not match image size {image.size}.")
+        scale_x = image.width / width
+        scale_y = image.height / height
+        bounds = [
+            (round(left * scale_x), round(top * scale_y),
+             round(right * scale_x), round(bottom * scale_y))
+            for left, top, right, bottom in bounds
+        ]
+
+    draw = ImageDraw.Draw(image)
+    for left, top, right, bottom in bounds:
+        if left > 0:
+            draw.line((left, top, left, bottom - 1), fill="blue", width=2)
+        if top > 0:
+            draw.line((left, top, right - 1, top), fill="blue", width=2)
+
+
+def create_error_visualizations(result_directory, sample_count=10):
+    if isinstance(sample_count, bool) or not isinstance(sample_count, int) or sample_count < 1:
+        raise ValueError("sample_count must be a positive integer.")
+
+    result_directory = Path(result_directory).resolve()
+    scores_path = result_directory / "scores.json"
+    with scores_path.open(encoding="utf-8") as scores_file:
+        scores = json.load(scores_file)
+
+    details = scores.get("details")
+    if not isinstance(details, list):
+        raise ValueError(f"Expected a details list in {scores_path}.")
+
+    method, image_root, tile_manifest = read_split_layout(result_directory)
+    output_directory = result_directory / OUTPUT_DIRECTORY_NAME
+    output_directory.mkdir(exist_ok=True)
+    error_details = [record for record in details if record.get("correctness") != "correct"]
+    if len(error_details) > sample_count:
+        error_details = random.Random(0).sample(error_details, sample_count)
+    created = 0
+    marked_predictions = 0
+    missing_prediction_points = 0
+
+    for index, record in enumerate(error_details, start=1):
+        point = record.get("pred")
+        has_valid_point = not (
+            not isinstance(point, list)
+            or len(point) != 2
+            or any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                for value in point
+            )
+        )
+        image_path = Path(record["img_path"])
+        if not image_path.is_absolute():
+            image_path = result_directory / image_path
+        with Image.open(image_path) as source:
+            image = source.convert("RGB")
+
+        if has_valid_point and not (
+            0 <= point[0] < image.width and 0 <= point[1] < image.height
+        ):
+            has_valid_point = False
+        bbox = record.get("bbox")
+        has_valid_bbox = (
+            isinstance(bbox, list)
+            and len(bbox) == 4
+            and all(
+                isinstance(value, (int, float)) and not isinstance(value, bool)
+                and math.isfinite(value)
+                for value in bbox
+            )
+            and 0 <= bbox[0] < bbox[2] <= image.width
+            and 0 <= bbox[1] < bbox[3] <= image.height
+        )
+        if not has_valid_point:
+            missing_prediction_points += 1
+        if not has_valid_point and not has_valid_bbox:
+            continue
+
+        view = image
+        if method:
+            if tile_manifest is not None:
+                filename = image_path.relative_to(image_root).as_posix()
+                sizes = tile_manifest[filename][f"{method}_sizes"]
+            else:
+                from grounding_experiment import cut_tiles
+
+                _, sizes = cut_tiles(image, method, scale_factor=1)
+            draw_split_guides(view, method, sizes)
+        instruction_cn = find_instruction_cn(record, image_path)
+        if has_valid_bbox:
+            draw_target_box(view, bbox, instruction_cn)
+        if has_valid_point:
+            draw_cross(view, tuple(round(pixel) for pixel in point))
+            marked_predictions += 1
+
+        sample_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(record.get("id", index)))
+        output_path = output_directory / f"{image_path.stem}_{sample_id}.png"
+        view.save(output_path)
+        created += 1
+
+    return {
+        "created": created,
+        "marked_predictions": marked_predictions,
+        "missing_prediction_points": missing_prediction_points,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("result_directory", type=Path, help="Directory containing scores.json")
+    parser.add_argument(
+        "--sample-count",
+        type=int,
+        default=10,
+        help="Maximum number of error samples to visualize (default: 10).",
+    )
+    args = parser.parse_args()
+
+    if args.sample_count < 1:
+        parser.error("--sample-count must be a positive integer.")
+    summary = create_error_visualizations(
+        args.result_directory, sample_count=args.sample_count
+    )
+    print(
+        f"Created {summary['created']} error images in "
+        f"{args.result_directory / OUTPUT_DIRECTORY_NAME}; "
+        f"marked {summary['marked_predictions']} predictions; "
+        f"{summary['missing_prediction_points']} images had no valid prediction point."
+    )
+
+
+if __name__ == "__main__":
+    main()
